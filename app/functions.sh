@@ -316,6 +316,81 @@ function get_nginx_proxy_container {
     [[ -n "$nginx_cid" ]] && echo "$nginx_cid"
 }
 
+function check_container_proxy_config {
+    # Inspect a single container and report why nginx-proxy / acme-companion
+    # would fail to obtain a certificate for it. Reads the container's
+    # VIRTUAL_HOST, LETSENCRYPT_HOST and VIRTUAL_PORT environment variables as
+    # well as its exposed ports from the Docker API.
+    #
+    # One human readable issue is printed per line on stdout.
+    # Return codes:
+    #   0 : web frontend container, configuration looks complete
+    #   1 : web frontend container, configuration is incomplete (issues printed)
+    #   2 : not a web frontend candidate (neither VIRTUAL_HOST nor
+    #       LETSENCRYPT_HOST is set), nothing to check
+    local id="${1?missing id}"
+    local _p
+    local json
+    json="$(docker_api "/containers/$id/json")"
+    if [[ -z "$json" ]] || [[ "$(jq -r 'has("Config")' <<< "$json" 2>/dev/null)" != "true" ]]; then
+        echo "$(date "+%Y/%m/%d %T"), Error: could not inspect container ${id}." >&2
+        return 1
+    fi
+
+    # Extract the relevant environment variables (empty when unset).
+    local virtual_host letsencrypt_host virtual_port
+    virtual_host="$(jq -r '.Config.Env[]? | select(startswith("VIRTUAL_HOST=")) | ltrimstr("VIRTUAL_HOST=")' <<< "$json" | head -n 1)"
+    letsencrypt_host="$(jq -r '.Config.Env[]? | select(startswith("LETSENCRYPT_HOST=")) | ltrimstr("LETSENCRYPT_HOST=")' <<< "$json" | head -n 1)"
+    virtual_port="$(jq -r '.Config.Env[]? | select(startswith("VIRTUAL_PORT=")) | ltrimstr("VIRTUAL_PORT=")' <<< "$json" | head -n 1)"
+
+    # A container is only a web frontend candidate if it sets at least one of
+    # VIRTUAL_HOST or LETSENCRYPT_HOST. This naturally excludes the nginx-proxy,
+    # docker-gen and acme-companion containers themselves.
+    if [[ -z "$virtual_host" && -z "$letsencrypt_host" ]]; then
+        return 2
+    fi
+
+    # Exposed TCP ports (numeric, ascending).
+    local -a exposed_ports=()
+    while read -r _p; do
+        [[ -n "$_p" ]] && exposed_ports+=("$_p")
+    done < <(jq -r '(.Config.ExposedPorts // {}) | keys[]? | select(endswith("/tcp")) | rtrimstr("/tcp")' <<< "$json" | sort -n)
+    local exposed_list="${exposed_ports[*]}"
+    exposed_list="${exposed_list:-none}"
+
+    local -a issues=()
+    [[ -z "$virtual_host" ]] && issues+=("missing VIRTUAL_HOST")
+    [[ -z "$letsencrypt_host" ]] && issues+=("missing LETSENCRYPT_HOST")
+
+    if [[ -n "$virtual_port" ]]; then
+        # A specific upstream port was requested: it must be exposed.
+        local port_exposed=false
+        for _p in "${exposed_ports[@]}"; do
+            [[ "$_p" == "$virtual_port" ]] && { port_exposed=true; break; }
+        done
+        [[ "$port_exposed" == false ]] && \
+            issues+=("VIRTUAL_PORT=${virtual_port} is not exposed by the container (exposed ports: ${exposed_list})")
+    else
+        # No VIRTUAL_PORT: nginx-proxy has to infer the upstream port.
+        if [[ "${#exposed_ports[@]}" -eq 0 ]]; then
+            issues+=("no port exposed and VIRTUAL_PORT not set")
+        elif [[ "${#exposed_ports[@]}" -gt 1 ]]; then
+            local has_default_port=false
+            for _p in "${exposed_ports[@]}"; do
+                [[ "$_p" == "80" ]] && { has_default_port=true; break; }
+            done
+            [[ "$has_default_port" == false ]] && \
+                issues+=("multiple ports exposed (${exposed_list}) but VIRTUAL_PORT not set, nginx-proxy cannot choose one")
+        fi
+    fi
+
+    if [[ "${#issues[@]}" -gt 0 ]]; then
+        printf '%s\n' "${issues[@]}"
+        return 1
+    fi
+    return 0
+}
+
 ## Nginx
 function reload_nginx {
     local _docker_gen_container; _docker_gen_container=$(get_docker_gen_container)

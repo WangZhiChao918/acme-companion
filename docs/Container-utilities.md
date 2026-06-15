@@ -21,3 +21,12 @@ To display informations about your existing certificates, use the following comm
 ```bash
 $ docker exec nginx-proxy-acme /app/cert_status
 ```
+
+### Run a preflight configuration check
+Before requesting certificates, you can scan the running containers for web frontends whose configuration would prevent certificate issuance (missing `VIRTUAL_HOST`, missing `LETSENCRYPT_HOST`, or a `VIRTUAL_PORT` that does not match one of the container's exposed ports):
+
+```bash
+$ docker exec nginx-proxy-acme /app/preflight_check
+```
+
+This command only reads container metadata and never modifies any container. It exits with a non-zero status when at least one web frontend container has an incomplete configuration, so it can be used as a preflight gate in scripts.

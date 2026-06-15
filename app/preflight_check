@@ -1,0 +1,56 @@
+#!/bin/bash
+
+# Scan the running Docker containers and report web frontend containers whose
+# configuration would prevent nginx-proxy / acme-companion from obtaining a
+# certificate (missing VIRTUAL_HOST, missing LETSENCRYPT_HOST, or a VIRTUAL_PORT
+# that does not match the container's exposed ports).
+#
+# This command is read-only: it inspects containers but never modifies them.
+
+# shellcheck source=functions.sh
+source /app/functions.sh
+
+echo '##### Web frontend preflight check #####'
+
+declare -i frontends=0
+declare -i incomplete=0
+
+# Iterate over running containers (id and name).
+while read -r cid cname; do
+    [[ -z "$cid" ]] && continue
+    cname="${cname#/}"
+
+    issues="$(check_container_proxy_config "$cid")"
+    rc=$?
+
+    case "$rc" in
+        2)
+            # Not a web frontend candidate, skip silently.
+            continue
+            ;;
+        0)
+            frontends+=1
+            echo "OK: ${cname}"
+            ;;
+        *)
+            frontends+=1
+            incomplete+=1
+            echo "INCOMPLETE: ${cname}"
+            while IFS= read -r issue; do
+                [[ -n "$issue" ]] && echo "  - ${issue}"
+            done <<< "$issues"
+            ;;
+    esac
+done < <(docker_api "/containers/json" | jq -r '.[] | "\(.Id) \(.Names[0])"')
+
+echo '########################################'
+if [[ "$frontends" -eq 0 ]]; then
+    echo "No web frontend containers (with VIRTUAL_HOST or LETSENCRYPT_HOST) found."
+else
+    echo "Checked ${frontends} web frontend container(s), ${incomplete} with incomplete configuration."
+fi
+
+# Exit non-zero when at least one web frontend is misconfigured so the command
+# can be used as a preflight gate.
+[[ "$incomplete" -gt 0 ]] && exit 1
+exit 0

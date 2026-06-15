@@ -4,6 +4,7 @@ set -e
 globalTests+=(
 	docker_api
 	docker_api_legacy
+	preflight_check
 	location_config
 	certs_single
 	certs_san
