@@ -1,0 +1,127 @@
+#!/bin/bash
+
+# generate_compose_example
+#
+# Generate a minimal docker-compose snippet for deploying a static frontend
+# site behind nginx-proxy and acme-companion (automatic Let's Encrypt TLS).
+#
+# This is a host-side helper for new users: it prints a ready-to-edit compose
+# file to stdout, wiring the frontend container's VIRTUAL_HOST / VIRTUAL_PORT /
+# LETSENCRYPT_HOST and the acme-companion DEFAULT_EMAIL so you don't have to
+# remember them by hand.
+
+set -u
+
+self="$(basename "$0")"
+
+usage() {
+  cat >&2 <<EOF
+Usage: $self -d <domain> -e <email> [-p <port>]
+
+Generate a minimal docker-compose snippet that serves a static frontend
+container behind nginx-proxy and acme-companion (automatic Let's Encrypt
+TLS). The generated YAML is printed to stdout.
+
+Options:
+  -d, --domain <domain>   Public domain name for the site (e.g. example.com). Required.
+  -e, --email  <email>    Email used for the Let's Encrypt account. Required.
+  -p, --port   <port>     Port the frontend container listens on. Default: 80.
+  -h, --help              Show this help and exit.
+
+Example:
+  $self -d example.com -e admin@example.com -p 8080 > docker-compose.yml
+EOF
+}
+
+domain=""
+email=""
+port="80"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -d|--domain)
+      domain="${2:-}"
+      shift 2
+      ;;
+    -e|--email)
+      email="${2:-}"
+      shift 2
+      ;;
+    -p|--port)
+      port="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown argument '$1'." >&2
+      usage
+      exit 1
+      ;;
+  esac
+done
+
+# Validate required inputs.
+if [[ -z "$domain" ]]; then
+  echo "Error: a domain is required (-d/--domain)." >&2
+  usage
+  exit 1
+fi
+
+if [[ -z "$email" ]]; then
+  echo "Error: an email is required (-e/--email)." >&2
+  usage
+  exit 1
+fi
+
+# Validate the port is an integer within the valid TCP range.
+if [[ ! "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+  echo "Error: port must be an integer between 1 and 65535 (got '$port')." >&2
+  exit 1
+fi
+
+cat <<EOF
+services:
+  # Your static frontend site. Replace the image (or add a build context)
+  # with your own. The container only needs to expose its HTTP port;
+  # nginx-proxy publishes ports 80/443 and terminates TLS.
+  frontend:
+    image: nginx:alpine
+    container_name: frontend
+    expose:
+      - "$port"
+    environment:
+      - VIRTUAL_HOST=$domain
+      - VIRTUAL_PORT=$port
+      - LETSENCRYPT_HOST=$domain
+
+  nginx-proxy:
+    image: nginxproxy/nginx-proxy
+    container_name: nginx-proxy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - html:/usr/share/nginx/html
+      - certs:/etc/nginx/certs:ro
+      - /var/run/docker.sock:/tmp/docker.sock:ro
+
+  acme-companion:
+    image: nginxproxy/acme-companion
+    container_name: nginx-proxy-acme
+    environment:
+      - DEFAULT_EMAIL=$email
+    volumes_from:
+      - nginx-proxy
+    volumes:
+      - certs:/etc/nginx/certs:rw
+      - acme:/etc/acme.sh
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+volumes:
+  html:
+  certs:
+  acme:
+EOF

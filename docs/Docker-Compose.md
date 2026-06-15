@@ -12,6 +12,62 @@ The following examples are minimal, clean starting points using compose file ver
 
 The use of named containers and volume is not required but helps keeping everything clear and organized.
 
+### Generating a starter compose file for a static site
+
+If you only need to serve a single static frontend container behind **nginx-proxy** and **acme-companion**, the [`app/generate_compose_example`](../app/generate_compose_example) helper prints a minimal, ready-to-edit Compose file for you. From a domain, an email and the port your frontend listens on, it wires the frontend container's `VIRTUAL_HOST`, `VIRTUAL_PORT` and `LETSENCRYPT_HOST`, along with the `DEFAULT_EMAIL` used for the Let's Encrypt account:
+
+```bash
+$ ./app/generate_compose_example -d example.com -e admin@example.com -p 8080 > docker-compose.yml
+```
+
+This produces:
+
+```yaml
+services:
+  # Your static frontend site. Replace the image (or add a build context)
+  # with your own. The container only needs to expose its HTTP port;
+  # nginx-proxy publishes ports 80/443 and terminates TLS.
+  frontend:
+    image: nginx:alpine
+    container_name: frontend
+    expose:
+      - "8080"
+    environment:
+      - VIRTUAL_HOST=example.com
+      - VIRTUAL_PORT=8080
+      - LETSENCRYPT_HOST=example.com
+
+  nginx-proxy:
+    image: nginxproxy/nginx-proxy
+    container_name: nginx-proxy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - html:/usr/share/nginx/html
+      - certs:/etc/nginx/certs:ro
+      - /var/run/docker.sock:/tmp/docker.sock:ro
+
+  acme-companion:
+    image: nginxproxy/acme-companion
+    container_name: nginx-proxy-acme
+    environment:
+      - DEFAULT_EMAIL=admin@example.com
+    volumes_from:
+      - nginx-proxy
+    volumes:
+      - certs:/etc/nginx/certs:rw
+      - acme:/etc/acme.sh
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+volumes:
+  html:
+  certs:
+  acme:
+```
+
+Replace the `frontend` service with your own image (or add a `build` context), then start everything with `docker compose up -d`. The port passed with `-p` (default `80`) must match the port your frontend container actually listens on.
+
 ### Two containers example
 
 ```yaml
