@@ -1,0 +1,403 @@
+#!/bin/bash
+
+# DNS-01 configuration diagnostic tool for nginxproxy/acme-companion.
+# Validates that required environment variables for the configured DNS provider
+# are present and non-empty. Does NOT call any external DNS API.
+#
+# Usage:
+#   /app/check_dns_config              # Run full diagnostic
+#   source /app/check_dns_config --source-only  # Source functions only
+
+# Allow the script functions to be sourced without running the check.
+if [[ "${1:-}" == "--source-only" ]]; then
+  # shellcheck source=functions.sh
+  source /app/functions.sh
+  return 0
+fi
+
+set -u
+
+# shellcheck source=functions.sh
+source /app/functions.sh
+
+# ---------------------------------------------------------------------------
+# Provider metadata: human-readable names, required env vars, and doc URLs.
+#
+# For providers with alternative credential modes (e.g. Cloudflare API token
+# vs global API key), use "|" to separate alternative groups. Variables within
+# a group are separated by ",".
+#
+# Format: "GROUP1_VAR1,GROUP1_VAR2|GROUP2_VAR1,GROUP2_VAR2"
+# At least one group must be fully satisfied.
+# ---------------------------------------------------------------------------
+
+declare -A DNS_PROVIDER_NAMES=(
+  [dns_cf]='Cloudflare'
+  [dns_aws]='Amazon Route 53'
+  [dns_dgon]='DigitalOcean'
+  [dns_gd]='GoDaddy'
+  [dns_azure]='Azure DNS'
+  [dns_gcloud]='Google Cloud DNS'
+  [dns_ns]='NameServer.com'
+  [dns_he]='Hurricane Electric'
+  [dns_ovh]='OVH'
+  [dns_cloudns]='ClouDNS'
+  [dns_namecom]='Name.com'
+  [dns_dnsimple]='DNSimple'
+  [dns_dynu]='Dynu'
+  [dns_freedns]='FreeDNS'
+  [dns_gandi]='Gandi LiveDNS'
+  [dns_hetzner]='Hetzner'
+  [dns_inwx]='INWX'
+  [dns_ispconfig]='ISPConfig'
+  [dns_linode]='Linode v4'
+  [dns_lua]='LuaDNS'
+  [dns_namecheap]='Namecheap'
+  [dns_netcup]='netcup'
+  [dns_one]='one.com'
+  [dns_pdns]='PowerDNS'
+  [dns_schlundtech]='SchlundTech'
+  [dns_unoeuro]='UnoEuro'
+  [dns_vscale]='Vscale'
+  [dns_yandex]='Yandex PDD'
+  [dns_zilore]='Zilore'
+  [dns_zone]='Zone.eu'
+)
+
+declare -A DNS_PROVIDER_VARS=(
+  # Cloudflare: global key (CF_Key + CF_Email) OR API token (CF_Token)
+  [dns_cf]='CF_Key,CF_Email|CF_Token'
+  [dns_aws]='AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY'
+  [dns_dgon]='DO_API_KEY'
+  [dns_gd]='GD_Key,GD_Secret'
+  [dns_azure]='AZUREDNS_SUBID,AZUREDNS_TENANTID,AZUREDNS_APPID,AZUREDNS_CLIENTSECRET'
+  # Google Cloud DNS uses a service account JSON file; validate the env var acme.sh expects.
+  [dns_gcloud]='CLOUDSDK_ACTIVE_CONFIG_NAME'
+  [dns_ns]='NS_UPDATE_SERVER,NS_TOKEN'
+  [dns_he]='HE_Username,HE_Password'
+  [dns_ovh]='OVH_AK,OVH_AS,OVH_CK,OVH_CS'
+  [dns_cloudns]='CLOUDNS_AUTH_ID,CLOUDNS_AUTH_PASSWORD'
+  [dns_namecom]='Namecom_Username,Namecom_Token'
+  [dns_dnsimple]='DNSimple_OAUTH_TOKEN'
+  [dns_dynu]='Dynu_ClientId,Dynu_Secret'
+  [dns_freedns]='FREEDNS_User,FREEDNS_Password'
+  [dns_gandi]='GANDI_LIVE_KEY'
+  [dns_hetzner]='HETZNER_Token'
+  [dns_inwx]='INWX_User,INWX_Password'
+  [dns_ispconfig]='ISPC_User,ISPC_Password,ISPC_Api'
+  [dns_linode]='LINODE_V4_API_KEY'
+  [dns_lua]='LUA_Key,LUA_Email'
+  [dns_namecheap]='NAMECHEAP_APIKEY,NAMECHEAP_USERNAME'
+  [dns_netcup]='NC_CID,NC_ApiKey,NC_ApiPassword'
+  [dns_one]='ONECOM_Token'
+  [dns_pdns]='PDNS_Url,PDNS_ServerId,PDNS_Token'
+  [dns_schlundtech]='SCHLUNDTECH_USER,SCHLUNDTECH_PASSWORD'
+  [dns_unoeuro]='UNO_Key,UNO_User'
+  [dns_vscale]='VSCALE_API_KEY'
+  [dns_yandex]='PDD_Token'
+  [dns_zilore]='Zilore_Key'
+  [dns_zone]='ZONE_Username,ZONE_Key'
+)
+
+declare -A DNS_PROVIDER_DOCS=(
+  [dns_cf]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_cf.sh'
+  [dns_aws]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_aws.sh'
+  [dns_dgon]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_dgon.sh'
+  [dns_gd]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_gd.sh'
+  [dns_azure]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_azure.sh'
+  [dns_gcloud]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_gcloud.sh'
+  [dns_ns]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_ns.sh'
+  [dns_he]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_he.sh'
+  [dns_ovh]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_ovh.sh'
+  [dns_cloudns]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_cloudns.sh'
+  [dns_namecom]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_namecom.sh'
+  [dns_dnsimple]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_dnsimple.sh'
+  [dns_dynu]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_dynu.sh'
+  [dns_freedns]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_freedns.sh'
+  [dns_gandi]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_gandi.sh'
+  [dns_hetzner]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_hetzner.sh'
+  [dns_inwx]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_inwx.sh'
+  [dns_ispconfig]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_ispconfig.sh'
+  [dns_linode]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_linode.sh'
+  [dns_lua]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_lua.sh'
+  [dns_namecheap]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_namecheap.sh'
+  [dns_netcup]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_netcup.sh'
+  [dns_one]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_one.sh'
+  [dns_pdns]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_pdns.sh'
+  [dns_schlundtech]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_schlundtech.sh'
+  [dns_unoeuro]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_unoeuro.sh'
+  [dns_vscale]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_vscale.sh'
+  [dns_yandex]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_yandex.sh'
+  [dns_zilore]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_zilore.sh'
+  [dns_zone]='https://github.com/acmesh-official/acme.sh/blob/master/dnsapi/dns_zone.sh'
+)
+
+# ---------------------------------------------------------------------------
+# parse_acmesh_dns_config
+#
+# Parse the ACMESH_DNS_API_CONFIG environment variable (JSON or YAML) and
+# populate the global associative array _PARSED_DNS_CONFIG.
+#
+# JSON is detected when the value starts with "{" (after trimming).
+# Otherwise it is treated as simple YAML (key: value per line).
+# ---------------------------------------------------------------------------
+function parse_acmesh_dns_config {
+  local raw="${1:-}"
+  # Reset
+  declare -gA _PARSED_DNS_CONFIG=()
+
+  if [[ -z "$raw" ]]; then
+    return 1
+  fi
+
+  # Trim leading/trailing whitespace
+  local trimmed
+  trimmed="$(echo "$raw" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+
+  if [[ "$trimmed" == "{"* ]]; then
+    # JSON mode — use jq
+    local keys
+    keys="$(echo "$trimmed" | jq -r 'keys[]' 2>/dev/null)" || return 1
+    local key value
+    while IFS= read -r key; do
+      value="$(echo "$trimmed" | jq -r --arg k "$key" '.[$k]')"
+      _PARSED_DNS_CONFIG["$key"]="$value"
+    done <<< "$keys"
+  else
+    # Simple YAML mode: "KEY: value" per line
+    local line key value
+    while IFS= read -r line; do
+      # Skip blank lines and comments
+      [[ -z "$line" || "$line" == \#* ]] && continue
+      if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*:[[:space:]]*(.*) ]]; then
+        key="${BASH_REMATCH[1]}"
+        value="${BASH_REMATCH[2]}"
+        # Strip surrounding quotes from value
+        value="${value#\"}"
+        value="${value%\"}"
+        value="${value#\'}"
+        value="${value%\'}"
+        _PARSED_DNS_CONFIG["$key"]="$value"
+      fi
+    done <<< "$trimmed"
+  fi
+
+  if [[ ${#_PARSED_DNS_CONFIG[@]} -eq 0 ]]; then
+    return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# check_provider_vars
+#
+# Given a DNS API name, check whether the required environment variables are
+# set and non-empty. Supports alternative credential groups separated by "|".
+#
+# Outputs lines like:
+#   [OK] CF_Key
+#   [MISSING] CF_Email
+#
+# Returns 0 if at least one credential group is fully satisfied, 1 otherwise.
+# ---------------------------------------------------------------------------
+function check_provider_vars {
+  local dns_api="${1:?}"
+  local var_spec="${DNS_PROVIDER_VARS[$dns_api]:-}"
+  local provider_name="${DNS_PROVIDER_NAMES[$dns_api]:-unknown}"
+
+  if [[ -z "$var_spec" ]]; then
+    echo "  (no variable requirements known for $dns_api — please verify manually)"
+    echo ""
+    echo "  Documentation: https://github.com/acmesh-official/acme.sh/wiki/dnsapi"
+    return 0
+  fi
+
+  local -a groups
+  IFS='|' read -r -a groups <<< "$var_spec"
+
+  local group_satisfied='false'
+  local best_group_missing=999
+  local -a report_lines
+  local -a best_report_lines
+
+  for group in "${groups[@]}"; do
+    local -a vars
+    IFS=',' read -r -a vars <<< "$group"
+    local missing_count=0
+    local -a group_lines
+
+    for var in "${vars[@]}"; do
+      # Look up the variable in the parsed DNS config (works for both
+      # raw JSON/YAML and already-parsed associative array modes).
+      # Fall back to shell environment for any standalone exports.
+      local value="${_PARSED_DNS_CONFIG[$var]:-${!var:-}}"
+      if [[ -n "$value" ]]; then
+        group_lines+=("  [OK] $var = ***")
+      else
+        group_lines+=("  [MISSING] $var = (not set)")
+        (( missing_count++ )) || true
+      fi
+    done
+
+    # Track the group with the fewest missing vars as the "best" report
+    if [[ $missing_count -lt $best_group_missing ]]; then
+      best_group_missing=$missing_count
+      best_report_lines=("${group_lines[@]}")
+    fi
+
+    if [[ $missing_count -eq 0 ]]; then
+      group_satisfied='true'
+      report_lines=("${group_lines[@]}")
+    fi
+  done
+
+  if [[ "$group_satisfied" == 'true' ]]; then
+    for line in "${report_lines[@]}"; do
+      echo "$line"
+    done
+    return 0
+  else
+    for line in "${best_report_lines[@]}"; do
+      echo "$line"
+    done
+    echo ""
+    echo "Error: $best_group_missing required variable(s) missing for $dns_api ($provider_name)."
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# check_dns_config
+#
+# Main entry point. Validates the full DNS-01 configuration and prints a
+# human-readable report. Returns 0 on success, 1 on errors.
+# ---------------------------------------------------------------------------
+function check_dns_config {
+  local errors=0
+  local config_source='none'
+  local dns_api=''
+  local dns_sleep=''
+
+  echo "DNS-01 Configuration Check"
+  echo "=========================="
+
+  # ------------------------------------------------------------------
+  # 1. Determine configuration source and populate _PARSED_DNS_CONFIG
+  # ------------------------------------------------------------------
+
+  # Option A: already-parsed associative array (from letsencrypt_service_data)
+  if declare -p DEFAULT_ACMESH_DNS_API_CONFIG &>/dev/null; then
+    config_source='default (parsed letsencrypt_service_data)'
+    # Copy into our working array
+    declare -gA _PARSED_DNS_CONFIG
+    for key in "${!DEFAULT_ACMESH_DNS_API_CONFIG[@]}"; do
+      _PARSED_DNS_CONFIG["$key"]="${DEFAULT_ACMESH_DNS_API_CONFIG[$key]}"
+    done
+  # Option B: raw ACMESH_DNS_API_CONFIG environment variable
+  elif [[ -n "${ACMESH_DNS_API_CONFIG:-}" ]]; then
+    config_source='default (ACMESH_DNS_API_CONFIG env var)'
+    if ! parse_acmesh_dns_config "$ACMESH_DNS_API_CONFIG"; then
+      echo "Error: failed to parse ACMESH_DNS_API_CONFIG (expected JSON or YAML)."
+      echo ""
+      echo "Documentation: https://github.com/acmesh-official/acme.sh/wiki/dnsapi"
+      echo "See also: docs/Let's-Encrypt-and-ACME.md"
+      return 1
+    fi
+  else
+    echo "Error: ACMESH_DNS_API_CONFIG is not set and no parsed configuration was found."
+    echo ""
+    echo "To use DNS-01 challenge, set ACMESH_DNS_API_CONFIG to a JSON or YAML string"
+    echo "containing at least a DNS_API property."
+    echo ""
+    echo "Example:"
+    echo '  ACMESH_DNS_API_CONFIG='"'"'{"DNS_API": "dns_cf", "CF_Key": "...", "CF_Email": "..."}'"'"
+    echo ""
+    echo "Documentation: https://github.com/acmesh-official/acme.sh/wiki/dnsapi"
+    echo "See also: docs/Let's-Encrypt-and-ACME.md"
+    return 1
+  fi
+
+  # ------------------------------------------------------------------
+  # 2. Extract DNS_API
+  # ------------------------------------------------------------------
+  dns_api="${_PARSED_DNS_CONFIG[DNS_API]:-}"
+  if [[ -z "$dns_api" ]]; then
+    echo "Error: DNS_API property is missing from the DNS configuration."
+    echo ""
+    echo "The DNS_API property must be set to the name of an acme.sh DNS API script"
+    echo "(e.g. dns_cf, dns_aws, dns_dgon)."
+    echo ""
+    echo "Documentation: https://github.com/acmesh-official/acme.sh/wiki/dnsapi"
+    return 1
+  fi
+
+  local provider_name="${DNS_PROVIDER_NAMES[$dns_api]:-}"
+  local display_name
+  if [[ -n "$provider_name" ]]; then
+    display_name="$dns_api ($provider_name)"
+  else
+    display_name="$dns_api"
+  fi
+
+  echo "DNS API provider: $display_name"
+  echo "Config source: $config_source"
+  echo ""
+
+  # ------------------------------------------------------------------
+  # 3. Validate provider and required variables
+  # ------------------------------------------------------------------
+  if [[ -z "$provider_name" ]]; then
+    echo "Warning: $dns_api is not in the list of known DNS providers."
+    echo "  This does not necessarily mean it is invalid — acme.sh supports many providers."
+    echo "  Please verify the required variables manually."
+    echo ""
+    echo "  Full provider list: https://github.com/acmesh-official/acme.sh/wiki/dnsapi"
+    echo ""
+  fi
+
+  echo "Required variables:"
+  if ! check_provider_vars "$dns_api"; then
+    (( errors++ )) || true
+  fi
+  echo ""
+
+  # ------------------------------------------------------------------
+  # 4. Validate DNS_SLEEP (optional)
+  # ------------------------------------------------------------------
+  dns_sleep="${_PARSED_DNS_CONFIG[DNS_SLEEP]:-}"
+  if [[ -n "$dns_sleep" ]]; then
+    if [[ "$dns_sleep" =~ ^[0-9]+$ ]] && [[ "$dns_sleep" -gt 0 ]]; then
+      echo "DNS_SLEEP: $dns_sleep (OK)"
+    else
+      echo "DNS_SLEEP: $dns_sleep (WARNING: expected a positive integer)"
+      echo "  acme.sh will not use --dnssleep unless the value is a valid positive integer."
+    fi
+  else
+    echo "DNS_SLEEP: (not set — acme.sh will use its default)"
+  fi
+  echo ""
+
+  # ------------------------------------------------------------------
+  # 5. Summary
+  # ------------------------------------------------------------------
+  local doc_url="${DNS_PROVIDER_DOCS[$dns_api]:-https://github.com/acmesh-official/acme.sh/wiki/dnsapi}"
+
+  if [[ $errors -eq 0 ]]; then
+    echo "Result: OK"
+    echo ""
+    echo "Documentation: $doc_url"
+    echo "See also: docs/Let's-Encrypt-and-ACME.md"
+    return 0
+  else
+    echo "Result: FAILED ($errors error(s))"
+    echo ""
+    echo "Documentation: $doc_url"
+    echo "See also: docs/Let's-Encrypt-and-ACME.md"
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Entry point (only runs when the script is executed, not sourced)
+# ---------------------------------------------------------------------------
+check_dns_config

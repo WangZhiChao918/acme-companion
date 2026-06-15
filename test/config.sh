@@ -20,6 +20,7 @@ globalTests+=(
 	certs_renew_after
 	certs_default_renew_deprecated
 	ocsp_must_staple
+	dns_config_check
 )
 
 # The acme_eab test requires Pebble with a specific configuration

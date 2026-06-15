@@ -182,6 +182,18 @@ function check_renew_after_env {
     fi
 }
 
+function check_dns_config_startup {
+    # When ACME_CHALLENGE is DNS-01, validate that the DNS provider
+    # environment variables look correct before we even start the service.
+    # This is a warning only — per-container overrides may still be valid.
+    if [[ "${ACME_CHALLENGE:-}" == "DNS-01" ]]; then
+        echo "Info: ACME_CHALLENGE is DNS-01, running DNS configuration check..."
+        if ! /app/check_dns_config; then
+            echo "Warning: DNS-01 configuration check found issues. Per-container overrides may still provide valid configuration."
+        fi
+    fi
+}
+
 if [[ "$*" == "/bin/bash /app/start.sh" ]]; then
     print_version
     check_docker_socket
@@ -211,6 +223,7 @@ if [[ "$*" == "/bin/bash /app/start.sh" ]]; then
     check_dh_group
     reload_nginx
     check_default_account
+    check_dns_config_startup
     check_renew_after_env
 fi
 
