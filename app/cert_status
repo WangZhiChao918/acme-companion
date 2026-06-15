@@ -1,4 +1,21 @@
 #!/bin/bash
+
+# Renewal threshold in days (matches letsencrypt_service default)
+RENEW_DAYS="${ACME_RENEW_AFTER:-60}"
+
+# Parse arguments
+OUTPUT_MODE="text"
+for arg in "$@"; do
+  case "$arg" in
+    --json) OUTPUT_MODE="json" ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      echo "Usage: cert_status [--json]" >&2
+      exit 1
+      ;;
+  esac
+done
+
 function print_cert_info {
   local enddate
   local subject
@@ -39,45 +56,135 @@ function print_cert_info {
   done <<< "$san_str"
 }
 
-echo '##### Certificate status #####'
-for cert in /etc/nginx/certs/*/fullchain.pem; do
-    [[ -e "$cert" ]] || continue
-    if [[ -e "${cert%fullchain.pem}chain.pem" ]]; then
-        # Verify the certificate with OpenSSL.
-        if verify=$(openssl verify -untrusted "${cert%fullchain.pem}chain.pem" "$cert" 2>&1); then
-            echo "$verify"
-            # Print certificate info.
-            print_cert_info "$cert"
-        else
-            echo "${cert}: EXPIRED"
-            # Print certificate info.
-            print_cert_info "$cert" "expired"
-        fi
-    else
-        echo "${cert}: no corresponding chain.pem file, unable to verify certificate"
-        # Print certificate info.
-        print_cert_info "$cert"
-    fi
+# Collect the domains whose .crt symlinks point to the given certificate.
+# Result is stored in the global array `symlinked_domains`.
+function get_symlinked_domains {
+  local cert="$1"
+  unset symlinked_domains
+  for symlink in /etc/nginx/certs/*.crt; do
+      [[ -e "$symlink" ]] || continue
+      if [[ "$(readlink -f "$symlink")" == "$cert" ]]; then
+          domain="${symlink%.crt}"
+          domain="${domain//\/etc\/nginx\/certs\//}"
+          symlinked_domains+=("$domain")
+      fi
+  done
+}
 
-    # Find the .crt files in /etc/nginx/certs which are
-    # symlinks pointing to the current certificate.
-    unset symlinked_domains
-    for symlink in /etc/nginx/certs/*.crt; do
-        [[ -e "$symlink" ]] || continue
-        if [[ "$(readlink -f "$symlink")" == "$cert" ]]; then
-            domain="${symlink%.crt}"
-            domain="${domain//\/etc\/nginx\/certs\//}"
-            symlinked_domains+=("$domain")
-        fi
-    done
+if [[ "$OUTPUT_MODE" == "json" ]]; then
+  # ── JSON output mode ──────────────────────────────────────────────────
+  now_epoch="$(date +%s)"
+  renew_threshold_seconds="$(( RENEW_DAYS * 86400 ))"
+  json_entries=""
 
-    # Display symlinks pointing to the current cert if there is any.
-    if [[ ${#symlinked_domains[@]} -gt 0 ]]; then
-        echo "Certificate is used by the following domain(s):"
-        for domain in "${symlinked_domains[@]}"; do
-          echo "- $domain"
-        done
-    fi
+  for cert in /etc/nginx/certs/*/fullchain.pem; do
+      [[ -e "$cert" ]] || continue
 
-    echo '##############################'
-done
+      # Determine certificate verification status.
+      status="valid"
+      if [[ -e "${cert%fullchain.pem}chain.pem" ]]; then
+          if ! openssl verify -untrusted "${cert%fullchain.pem}chain.pem" "$cert" >/dev/null 2>&1; then
+              status="expired"
+          fi
+      else
+          status="unverified"
+      fi
+
+      # Extract issuer.
+      issuer="$(openssl x509 -noout -issuer -in "$cert" | sed -n 's/.*CN = \(.*\)/\1/p')"
+      case "$issuer" in
+          R3 | R4 | E1 | E2) issuer="Let's Encrypt $issuer" ;;
+          *) ;;
+      esac
+
+      # Extract expiry date and compute remaining days.
+      enddate_raw="$(openssl x509 -noout -enddate -in "$cert" | sed -n 's/notAfter=\(.*$\)/\1/p')"
+      enddate_trimmed="${enddate_raw% GMT}"
+      enddate_epoch="$(date --utc --date "$enddate_trimmed" "+%s" 2>/dev/null \
+                       || date -j -f "%b %d %T %Y %Z" "$enddate_raw" "+%s" 2>/dev/null)"
+      remaining_seconds="$(( enddate_epoch - now_epoch ))"
+      remaining_days="$(( remaining_seconds / 86400 ))"
+
+      # Determine whether renewal is needed.
+      if [[ "$status" == "expired" ]] || [[ "$remaining_seconds" -le "$renew_threshold_seconds" ]]; then
+          needs_renewal="true"
+      else
+          needs_renewal="false"
+      fi
+
+      # Collect symlinked domains.
+      get_symlinked_domains "$cert"
+      if [[ ${#symlinked_domains[@]} -gt 0 ]]; then
+          domains_json="$(printf '%s\n' "${symlinked_domains[@]}" | jq -R . | jq -s .)"
+      else
+          domains_json="[]"
+      fi
+
+      # Build the JSON entry.
+      entry="$(jq -n \
+          --arg cert_path "$cert" \
+          --arg expiry "$enddate_raw" \
+          --argjson remaining_days "$remaining_days" \
+          --arg issuer "$issuer" \
+          --argjson needs_renewal "$needs_renewal" \
+          --arg status "$status" \
+          --argjson domains "$domains_json" \
+          '{
+              domains: $domains,
+              cert_path: $cert_path,
+              expiry: $expiry,
+              remaining_days: $remaining_days,
+              issuer: $issuer,
+              needs_renewal: $needs_renewal,
+              status: $status
+          }')"
+
+      if [[ -z "$json_entries" ]]; then
+          json_entries="$entry"
+      else
+          json_entries="$json_entries,$entry"
+      fi
+  done
+
+  if [[ -z "$json_entries" ]]; then
+      echo "[]"
+  else
+      printf '[%s]' "$json_entries" | jq .
+  fi
+else
+  # ── Default text output mode (unchanged) ──────────────────────────────
+  echo '##### Certificate status #####'
+  for cert in /etc/nginx/certs/*/fullchain.pem; do
+      [[ -e "$cert" ]] || continue
+      if [[ -e "${cert%fullchain.pem}chain.pem" ]]; then
+          # Verify the certificate with OpenSSL.
+          if verify=$(openssl verify -untrusted "${cert%fullchain.pem}chain.pem" "$cert" 2>&1); then
+              echo "$verify"
+              # Print certificate info.
+              print_cert_info "$cert"
+          else
+              echo "${cert}: EXPIRED"
+              # Print certificate info.
+              print_cert_info "$cert" "expired"
+          fi
+      else
+          echo "${cert}: no corresponding chain.pem file, unable to verify certificate"
+          # Print certificate info.
+          print_cert_info "$cert"
+      fi
+
+      # Find the .crt files in /etc/nginx/certs which are
+      # symlinks pointing to the current certificate.
+      get_symlinked_domains "$cert"
+
+      # Display symlinks pointing to the current cert if there is any.
+      if [[ ${#symlinked_domains[@]} -gt 0 ]]; then
+          echo "Certificate is used by the following domain(s):"
+          for domain in "${symlinked_domains[@]}"; do
+            echo "- $domain"
+          done
+      fi
+
+      echo '##############################'
+  done
+fi
