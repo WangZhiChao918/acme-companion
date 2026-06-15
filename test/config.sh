@@ -2,6 +2,7 @@
 set -e
 
 globalTests+=(
+	preflight_check
 	docker_api
 	docker_api_legacy
 	location_config
