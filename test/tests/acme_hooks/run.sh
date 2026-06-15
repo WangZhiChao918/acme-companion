@@ -1,16 +1,22 @@
 #!/bin/bash
 
-## Test for the hooks of acme.sh
+## Test for the hooks of acme.sh with context environment variables
 
+# Default hooks: dump env vars and create marker files
 default_pre_hook_file="/tmp/default_prehook"
-default_pre_hook_command="touch $default_pre_hook_file"
+default_pre_hook_env="/tmp/default_prehook_env"
+default_pre_hook_command="env | grep ^ACME_ | sort > $default_pre_hook_env && touch $default_pre_hook_file"
 default_post_hook_file="/tmp/default_posthook"
-default_post_hook_command="touch $default_post_hook_file"
+default_post_hook_env="/tmp/default_posthook_env"
+default_post_hook_command="env | grep ^ACME_ | sort > $default_post_hook_env && touch $default_post_hook_file"
 
+# Per-container hooks: dump env vars and create marker files
 percontainer_pre_hook_file="/tmp/percontainer_prehook"
-percontainer_pre_hook_command="touch $percontainer_pre_hook_file"
+percontainer_pre_hook_env="/tmp/percontainer_prehook_env"
+percontainer_pre_hook_command="env | grep ^ACME_ | sort > $percontainer_pre_hook_env && touch $percontainer_pre_hook_file"
 percontainer_post_hook_file="/tmp/percontainer_posthook"
-percontainer_post_hook_command="touch $percontainer_post_hook_file"
+percontainer_post_hook_env="/tmp/percontainer_posthook_env"
+percontainer_post_hook_command="env | grep ^ACME_ | sort > $percontainer_post_hook_env && touch $percontainer_post_hook_file"
 
 if [[ -z $GITHUB_ACTIONS ]]; then
   le_container_name="$(basename "${0%/*}")_$(date "+%Y-%m-%d_%H.%M.%S")"
@@ -28,6 +34,7 @@ IFS=',' read -r -a domains <<< "$TEST_DOMAINS"
 function cleanup {
   # Remove the Nginx container silently.
   docker rm --force "${domains[0]}" &> /dev/null
+  docker rm --force "${domains[1]}" &> /dev/null
   # Cleanup the files created by this run of the test to avoid foiling following test(s).
   docker exec "$le_container_name" /app/cleanup_test_artifacts
   # Stop the LE container
@@ -37,7 +44,7 @@ trap cleanup EXIT
 
 container_email="contact@${domains[0]}"
 
-# Run an nginx container for ${domains[0]} with LETSENCRYPT_EMAIL set.
+# Run an nginx container for ${domains[0]} with LETSENCRYPT_EMAIL set (uses default hooks).
 run_nginx_container --hosts "${domains[0]}" \
   --cli-args "--env LETSENCRYPT_EMAIL=${container_email}"
 
@@ -50,70 +57,139 @@ run_nginx_container --hosts "${domains[1]}" \
 # Wait for a symlink at /etc/nginx/certs/${domains[0]}.crt
 wait_for_symlink "${domains[0]}" "$le_container_name"
 
-acme_pre_hook_key="Le_PreHook="
-acme_post_hook_key="Le_PostHook="
-acme_base64_start="'__ACME_BASE64__START_"
-acme_base64_end="__ACME_BASE64__END_'"
+# --- Default hooks tests (domains[0]) ---
 
-# Check if the default command is deliverd properly in /etc/acme.sh
-if docker exec "$le_container_name" [[ ! -d "/etc/acme.sh/$container_email" ]]; then
-  echo "The /etc/acme.sh/$container_email folder does not exist."
-elif docker exec "$le_container_name" [[ ! -d "/etc/acme.sh/$container_email/${domains[0]}" ]]; then
-  echo "The /etc/acme.sh/$container_email/${domains[0]} folder does not exist."
-elif docker exec "$le_container_name" [[ ! -f "/etc/acme.sh/$container_email/${domains[0]}/${domains[0]}.conf" ]]; then
-  echo "The /etc/acme.sh/$container_email/${domains[0]}/${domains[0]}.conf file does not exist."
-fi
-
-default_pre_hook_command_base64="${acme_pre_hook_key}${acme_base64_start}$(echo -n "$default_pre_hook_command" | base64)${acme_base64_end}"
-default_post_hook_command_base64="${acme_post_hook_key}${acme_base64_start}$(echo -n "$default_post_hook_command" | base64)${acme_base64_end}"
-
-default_acme_pre_hook="$(docker exec "$le_container_name" grep "$acme_pre_hook_key" "/etc/acme.sh/$container_email/${domains[0]}/${domains[0]}.conf")"
-default_acme_post_hook="$(docker exec "$le_container_name" grep "$acme_post_hook_key" "/etc/acme.sh/$container_email/${domains[0]}/${domains[0]}.conf")"
-
-if [[ "$default_pre_hook_command_base64" != "$default_acme_pre_hook" ]]; then 
-  echo "Default prehook command not saved properly"
-fi
-if [[ "$default_post_hook_command_base64" != "$default_acme_post_hook" ]]; then 
-  echo "Default posthook command not saved properly"
-fi
-
-
-# Check if the default action is performed 
+# Check if the default pre-hook action was performed
 if docker exec "$le_container_name" [[ ! -f "$default_pre_hook_file" ]]; then
   echo "Default prehook action failed"
 fi
+
+# Check if the default post-hook action was performed
 if docker exec "$le_container_name" [[ ! -f "$default_post_hook_file" ]]; then
   echo "Default posthook action failed"
+fi
+
+# Verify default pre-hook env vars
+if docker exec "$le_container_name" [[ ! -f "$default_pre_hook_env" ]]; then
+  echo "Default prehook env file was not created"
+else
+  default_pre_env="$(docker exec "$le_container_name" cat "$default_pre_hook_env")"
+
+  if ! echo "$default_pre_env" | grep -q "^ACME_DOMAINS=.*${domains[0]}"; then
+    echo "Default prehook ACME_DOMAINS does not contain ${domains[0]}"
+  fi
+  if ! echo "$default_pre_env" | grep -q "^ACME_BASE_DOMAIN=${domains[0]}"; then
+    echo "Default prehook ACME_BASE_DOMAIN is not ${domains[0]}"
+  fi
+  if ! echo "$default_pre_env" | grep -q "^ACME_CERT_PATH="; then
+    echo "Default prehook ACME_CERT_PATH is not set"
+  fi
+  if ! echo "$default_pre_env" | grep -q "^ACME_CA_URI="; then
+    echo "Default prehook ACME_CA_URI is not set"
+  fi
+  if ! echo "$default_pre_env" | grep -q "^ACME_RENEW_ACTION=issue"; then
+    echo "Default prehook ACME_RENEW_ACTION is not 'issue'"
+  fi
+  if ! echo "$default_pre_env" | grep -q "^ACME_EXIT_CODE=$"; then
+    echo "Default prehook ACME_EXIT_CODE should be empty"
+  fi
+fi
+
+# Verify default post-hook env vars
+if docker exec "$le_container_name" [[ ! -f "$default_post_hook_env" ]]; then
+  echo "Default posthook env file was not created"
+else
+  default_post_env="$(docker exec "$le_container_name" cat "$default_post_hook_env")"
+
+  if ! echo "$default_post_env" | grep -q "^ACME_DOMAINS=.*${domains[0]}"; then
+    echo "Default posthook ACME_DOMAINS does not contain ${domains[0]}"
+  fi
+  if ! echo "$default_post_env" | grep -q "^ACME_BASE_DOMAIN=${domains[0]}"; then
+    echo "Default posthook ACME_BASE_DOMAIN is not ${domains[0]}"
+  fi
+  if ! echo "$default_post_env" | grep -q "^ACME_CERT_PATH="; then
+    echo "Default posthook ACME_CERT_PATH is not set"
+  fi
+  if ! echo "$default_post_env" | grep -q "^ACME_CA_URI="; then
+    echo "Default posthook ACME_CA_URI is not set"
+  fi
+  if ! echo "$default_post_env" | grep -q "^ACME_RENEW_ACTION=issue"; then
+    echo "Default posthook ACME_RENEW_ACTION is not 'issue'"
+  fi
+  if ! echo "$default_post_env" | grep -q "^ACME_EXIT_CODE=0"; then
+    echo "Default posthook ACME_EXIT_CODE is not '0'"
+  fi
+  if ! echo "$default_post_env" | grep -q "^ACME_ERROR_REASON=$"; then
+    echo "Default posthook ACME_ERROR_REASON should be empty on success"
+  fi
 fi
 
 # Wait for a symlink at /etc/nginx/certs/${domains[1]}.crt
 wait_for_symlink "${domains[1]}" "$le_container_name"
 
-# Check if the per-container command is deliverd properly in /etc/acme.sh
-if docker exec "$le_container_name" [[ ! -d "/etc/acme.sh/$container_email/${domains[1]}" ]]; then
-  echo "The /etc/acme.sh/$container_email/${domains[1]} folder does not exist."
-elif docker exec "$le_container_name" [[ ! -f "/etc/acme.sh/$container_email/${domains[1]}/${domains[1]}.conf" ]]; then
-  echo "The /etc/acme.sh/$container_email/${domains[1]}/${domains[1]}.conf file does not exist."
-fi
+# --- Per-container hooks tests (domains[1]) ---
 
-percontainer_pre_hook_command_base64="${acme_pre_hook_key}${acme_base64_start}$(echo -n "$percontainer_pre_hook_command" | base64)${acme_base64_end}"
-percontainer_post_hook_command_base64="${acme_post_hook_key}${acme_base64_start}$(echo -n "$percontainer_post_hook_command" | base64)${acme_base64_end}"
-
-percontainer_acme_pre_hook="$(docker exec "$le_container_name" grep "$acme_pre_hook_key" "/etc/acme.sh/$container_email/${domains[1]}/${domains[1]}.conf")"
-percontainer_acme_post_hook="$(docker exec "$le_container_name" grep "$acme_post_hook_key" "/etc/acme.sh/$container_email/${domains[1]}/${domains[1]}.conf")"
-
-if [[ "$percontainer_pre_hook_command_base64" != "$percontainer_acme_pre_hook" ]]; then 
-  echo "Per-container prehook command not saved properly"
-fi
-if [[ "$percontainer_post_hook_command_base64" != "$percontainer_acme_post_hook" ]]; then 
-  echo "Per-container posthook command not saved properly"
-fi
-
-
-# Check if the percontainer action is performed 
+# Check if the per-container pre-hook action was performed
 if docker exec "$le_container_name" [[ ! -f "$percontainer_pre_hook_file" ]]; then
   echo "Per-container prehook action failed"
 fi
+
+# Check if the per-container post-hook action was performed
 if docker exec "$le_container_name" [[ ! -f "$percontainer_post_hook_file" ]]; then
   echo "Per-container posthook action failed"
+fi
+
+# Verify per-container pre-hook env vars
+if docker exec "$le_container_name" [[ ! -f "$percontainer_pre_hook_env" ]]; then
+  echo "Per-container prehook env file was not created"
+else
+  pc_pre_env="$(docker exec "$le_container_name" cat "$percontainer_pre_hook_env")"
+
+  if ! echo "$pc_pre_env" | grep -q "^ACME_DOMAINS=.*${domains[1]}"; then
+    echo "Per-container prehook ACME_DOMAINS does not contain ${domains[1]}"
+  fi
+  if ! echo "$pc_pre_env" | grep -q "^ACME_BASE_DOMAIN=${domains[1]}"; then
+    echo "Per-container prehook ACME_BASE_DOMAIN is not ${domains[1]}"
+  fi
+  if ! echo "$pc_pre_env" | grep -q "^ACME_CERT_PATH="; then
+    echo "Per-container prehook ACME_CERT_PATH is not set"
+  fi
+  if ! echo "$pc_pre_env" | grep -q "^ACME_CA_URI="; then
+    echo "Per-container prehook ACME_CA_URI is not set"
+  fi
+  if ! echo "$pc_pre_env" | grep -q "^ACME_RENEW_ACTION=issue"; then
+    echo "Per-container prehook ACME_RENEW_ACTION is not 'issue'"
+  fi
+  if ! echo "$pc_pre_env" | grep -q "^ACME_EXIT_CODE=$"; then
+    echo "Per-container prehook ACME_EXIT_CODE should be empty"
+  fi
+fi
+
+# Verify per-container post-hook env vars
+if docker exec "$le_container_name" [[ ! -f "$percontainer_post_hook_env" ]]; then
+  echo "Per-container posthook env file was not created"
+else
+  pc_post_env="$(docker exec "$le_container_name" cat "$percontainer_post_hook_env")"
+
+  if ! echo "$pc_post_env" | grep -q "^ACME_DOMAINS=.*${domains[1]}"; then
+    echo "Per-container posthook ACME_DOMAINS does not contain ${domains[1]}"
+  fi
+  if ! echo "$pc_post_env" | grep -q "^ACME_BASE_DOMAIN=${domains[1]}"; then
+    echo "Per-container posthook ACME_BASE_DOMAIN is not ${domains[1]}"
+  fi
+  if ! echo "$pc_post_env" | grep -q "^ACME_CERT_PATH="; then
+    echo "Per-container posthook ACME_CERT_PATH is not set"
+  fi
+  if ! echo "$pc_post_env" | grep -q "^ACME_CA_URI="; then
+    echo "Per-container posthook ACME_CA_URI is not set"
+  fi
+  if ! echo "$pc_post_env" | grep -q "^ACME_RENEW_ACTION=issue"; then
+    echo "Per-container posthook ACME_RENEW_ACTION is not 'issue'"
+  fi
+  if ! echo "$pc_post_env" | grep -q "^ACME_EXIT_CODE=0"; then
+    echo "Per-container posthook ACME_EXIT_CODE is not '0'"
+  fi
+  if ! echo "$pc_post_env" | grep -q "^ACME_ERROR_REASON=$"; then
+    echo "Per-container posthook ACME_ERROR_REASON should be empty on success"
+  fi
 fi
