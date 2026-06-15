@@ -21,3 +21,36 @@ To display informations about your existing certificates, use the following comm
 ```bash
 $ docker exec nginx-proxy-acme /app/cert_status
 ```
+
+For integration with a monitoring system, pass `--json` to get a machine readable
+report instead of the human readable one:
+
+```bash
+$ docker exec nginx-proxy-acme /app/cert_status --json
+```
+
+This outputs a JSON array with one object per certificate. Each object contains the
+certificate `subject`, the full list of `domains` (from the Subject Alternative Name
+extension), the `cert_path`, the human readable `expiration` and its Unix
+`expiration_timestamp`, the number of `days_remaining` before expiration, the `issuer`,
+and a `needs_renewal` boolean. A certificate is flagged as needing renewal once
+`days_remaining` drops to or below the renewal threshold (the `ACME_RENEW_AFTER` value,
+60 days by default):
+
+```json
+[
+  {
+    "cert_path": "/etc/nginx/certs/example.com/fullchain.pem",
+    "subject": "example.com",
+    "domains": [
+      "example.com",
+      "www.example.com"
+    ],
+    "issuer": "Let's Encrypt R3",
+    "expiration": "Sep 23 12:00:00 2026 GMT",
+    "expiration_timestamp": 1790164800,
+    "days_remaining": 89,
+    "needs_renewal": false
+  }
+]
+```

@@ -16,6 +16,7 @@ globalTests+=(
 	permissions_default
 	permissions_custom
 	symlinks
+	cert_status_json
 	acme_hooks
 	certs_renew_after
 	certs_default_renew_deprecated

@@ -1,4 +1,8 @@
 #!/bin/bash
+
+# shellcheck source=functions.sh
+source /app/functions.sh
+
 function print_cert_info {
   local enddate
   local subject
@@ -38,6 +42,46 @@ function print_cert_info {
       fi
   done <<< "$san_str"
 }
+
+function print_cert_status_json {
+    # Build a JSON array with one object per certificate found in the certs
+    # folder, delegating the per-certificate extraction to get_cert_info_json
+    # (defined in functions.sh). An empty array is returned if no certificate
+    # is present.
+    local cert
+    local -a cert_objects=()
+    for cert in /etc/nginx/certs/*/fullchain.pem; do
+        [[ -e "$cert" ]] || continue
+        cert_objects+=("$(get_cert_info_json "$cert")")
+    done
+
+    if [[ ${#cert_objects[@]} -eq 0 ]]; then
+        echo '[]'
+    else
+        printf '%s\n' "${cert_objects[@]}" | jq -s '.'
+    fi
+}
+
+# Parse command line arguments.
+json_output=false
+case "${1:-}" in
+    --json)
+        json_output=true
+        ;;
+    '')
+        ;;
+    *)
+        echo "Usage: ${0##*/} [--json]" >&2
+        exit 1
+        ;;
+esac
+
+# In JSON mode, output the structured status and exit before the human readable
+# report below, keeping the default text output unchanged.
+if [[ "$json_output" == true ]]; then
+    print_cert_status_json
+    exit 0
+fi
 
 echo '##### Certificate status #####'
 for cert in /etc/nginx/certs/*/fullchain.pem; do

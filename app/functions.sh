@@ -185,6 +185,79 @@ function check_cert_min_validity {
     [[ $cert_expiration -gt $min_validity ]] || return 1
 }
 
+function get_cert_info_json {
+    # Output a JSON object describing the certificate at path ($1), suitable for
+    # ingestion by a monitoring system. The object contains the following fields:
+    #   - cert_path             : the path to the certificate that was inspected
+    #   - subject               : the certificate Common Name (primary domain)
+    #   - domains               : array of every domain found in the SAN extension
+    #                             (falls back to the subject if there is no SAN)
+    #   - issuer                : the certificate issuer Common Name
+    #   - expiration            : the human readable expiration date (notAfter)
+    #   - expiration_timestamp  : the expiration date as a Unix timestamp
+    #   - days_remaining        : whole days until expiration (negative if expired)
+    #   - needs_renewal         : boolean, true when days_remaining is at or below
+    #                             the renewal threshold
+    #
+    # The renewal threshold in days defaults to the ACME_RENEW_AFTER environment
+    # variable (60 if unset) and can be overridden with the second argument ($2).
+    local cert_path="${1:?}"
+    local renew_after="${2:-${ACME_RENEW_AFTER:-60}}"
+
+    local issuer enddate subject expiration_timestamp days_remaining needs_renewal
+    local -a domains=()
+
+    issuer="$(openssl x509 -noout -issuer -in "$cert_path" | sed -n 's/.*CN *= *\(.*\)/\1/p')"
+    case "$issuer" in
+        R3 | R4 | E1 | E2)
+            issuer="Let's Encrypt $issuer"
+            ;;
+    esac
+
+    enddate="$(openssl x509 -noout -enddate -in "$cert_path" | sed -n 's/notAfter=\(.*$\)/\1/p')"
+    expiration_timestamp="$(date --utc --date "${enddate% GMT}" "+%s")"
+
+    subject="$(openssl x509 -noout -subject -in "$cert_path" | sed -n 's/.*CN *= *\([a-z0-9._*-]*\).*/\1/p')"
+
+    # Collect every DNS name from the Subject Alternative Name extension, falling
+    # back to the subject Common Name if the certificate has no SAN extension.
+    local san_raw san_entry
+    san_raw="$(openssl x509 -noout -text -in "$cert_path" | grep -oE 'DNS:[^,]+')"
+    while read -r san_entry; do
+        [[ -z "$san_entry" ]] && continue
+        domains+=("${san_entry#DNS:}")
+    done <<< "$san_raw"
+    [[ ${#domains[@]} -eq 0 && -n "$subject" ]] && domains+=("$subject")
+
+    days_remaining="$(( (expiration_timestamp - $(date "+%s")) / 86400 ))"
+    if [[ "$days_remaining" -le "$renew_after" ]]; then
+        needs_renewal=true
+    else
+        needs_renewal=false
+    fi
+
+    jq -n \
+        --arg cert_path "$cert_path" \
+        --arg subject "$subject" \
+        --arg issuer "$issuer" \
+        --arg expiration "$enddate" \
+        --argjson expiration_timestamp "$expiration_timestamp" \
+        --argjson days_remaining "$days_remaining" \
+        --argjson needs_renewal "$needs_renewal" \
+        --args \
+        '{
+            cert_path: $cert_path,
+            subject: $subject,
+            domains: $ARGS.positional,
+            issuer: $issuer,
+            expiration: $expiration,
+            expiration_timestamp: $expiration_timestamp,
+            days_remaining: $days_remaining,
+            needs_renewal: $needs_renewal
+        }' \
+        "${domains[@]}"
+}
+
 function get_self_cid {
     local self_cid=""
 
