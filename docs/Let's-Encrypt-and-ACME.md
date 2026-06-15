@@ -136,7 +136,7 @@ The `LETSENCRYPT_RESTART_CONTAINER` environment variable, when set to `true` on 
 
 #### Pre-Hook and Post-Hook
 
-The `ACME_PRE_HOOK` and `ACME_POST_HOOK` let you use the [`acme.sh` Pre- and Post-Hooks feature](https://github.com/acmesh-official/acme.sh/wiki/Using-pre-hook-post-hook-renew-hook-reloadcmd) to run commands respectively before and after the container's certificate has been issued. For more information see [Pre- and Post-Hook](./Hooks.md)
+The `ACME_PRE_HOOK` and `ACME_POST_HOOK` let you use the [`acme.sh` Pre- and Post-Hooks feature](https://github.com/acmesh-official/acme.sh/wiki/Using-pre-hook-post-hook-renew-hook-reloadcmd) to run commands respectively before and after the container's certificate has been issued. The `ACME_NOTIFY_HOOK` additionally lets the companion run a command after every issuance attempt (including failures), which is useful to send success or failure notifications. For more information see [Hooks](./Hooks.md)
 
 #### Certificate renewal timing
 

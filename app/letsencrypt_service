@@ -487,6 +487,30 @@ function update_cert {
     params_issue_arr=("${params_base_arr[@]}" "${params_issue_arr[@]}")
     [[ "$DEBUG" == 1 ]] && echo "Calling acme.sh --issue with the following parameters : ${params_issue_arr[*]}"
     echo "Creating/renewal $base_domain certificates... (${hosts_array[*]})"
+
+    # Record whether a certificate already exists so the notify hook can tell a new
+    # issuance apart from a renewal once acme.sh returns.
+    local cert_was_present='false'
+    [[ -f "${absolute_certificate_dir}/cert.pem" ]] && cert_was_present='true'
+
+    # Export context for the acme.sh pre/post hooks and the companion notify hook.
+    # The outcome variables (action, exit code, error) are reset here so a certificate
+    # processed earlier in the same run can't leak a stale value into this certificate's
+    # pre/post hooks (those run before the outcome is known).
+    export ACME_HOOK_DOMAINS="${hosts_array[*]}"
+    export ACME_HOOK_BASE_DOMAIN="$base_domain"
+    export ACME_HOOK_WILDCARD="$wildcard_certificate"
+    export ACME_HOOK_CHALLENGE="$acme_challenge"
+    export ACME_HOOK_CA_URI="$acme_ca_uri"
+    export ACME_HOOK_CERT_DIR="$absolute_certificate_dir"
+    export ACME_HOOK_CERT_FILE="${absolute_certificate_dir}/cert.pem"
+    export ACME_HOOK_KEY_FILE="${absolute_certificate_dir}/key.pem"
+    export ACME_HOOK_CHAIN_FILE="${absolute_certificate_dir}/chain.pem"
+    export ACME_HOOK_FULLCHAIN_FILE="${absolute_certificate_dir}/fullchain.pem"
+    export ACME_HOOK_ACTION=""
+    export ACME_HOOK_EXIT_CODE=""
+    export ACME_HOOK_ERROR=""
+
     acme.sh --issue "${params_issue_arr[@]}"
 
     local acmesh_return=$?
@@ -512,6 +536,46 @@ function update_cert {
         [[ $acmesh_return -eq 0 ]] \
             && should_reload_nginx='true' \
             && should_restart_container='true'
+    fi
+
+    # Determine the action taken and expose the outcome to the companion notify hook.
+    # acme.sh exit codes: 0 = issued/renewed, 2 = RENEW_SKIP, anything else = error.
+    local acme_hook_action
+    case "$acmesh_return" in
+        0)
+            if [[ "$cert_was_present" == 'true' ]]; then
+                acme_hook_action='renewed'
+            else
+                acme_hook_action='issued'
+            fi
+            ;;
+        2) acme_hook_action='skipped' ;;
+        *) acme_hook_action='error' ;;
+    esac
+    export ACME_HOOK_ACTION="$acme_hook_action"
+    export ACME_HOOK_EXIT_CODE="$acmesh_return"
+    if [[ "$acme_hook_action" == 'error' ]]; then
+        export ACME_HOOK_ERROR="acme.sh exited with code ${acmesh_return}"
+    else
+        export ACME_HOOK_ERROR=""
+    fi
+
+    # acme.sh has no hook that fires on failure, so the companion runs its own notify
+    # hook after every issuance attempt (success, skip or failure). This lets operators
+    # send Slack / 企业微信 notifications using the ACME_HOOK_* context exported above.
+    local -n acme_notify_hook="ACME_${cid}_NOTIFY_HOOK"
+    local notify_hook_command=''
+    if [[ -n "${acme_notify_hook}" ]]; then
+        # Use per-container notify hook
+        notify_hook_command="$acme_notify_hook"
+    elif [[ -n "${ACME_NOTIFY_HOOK// }" ]]; then
+        # Use default notify hook
+        notify_hook_command="$ACME_NOTIFY_HOOK"
+    fi
+    if [[ -n "$notify_hook_command" ]]; then
+        [[ "$DEBUG" == 1 ]] && echo "Running ACME_NOTIFY_HOOK for ${base_domain} (action=${acme_hook_action}, exit code=${acmesh_return})"
+        ( eval "$notify_hook_command" ) \
+            || echo "Warning: the ACME_NOTIFY_HOOK command for ${base_domain} exited with a non-zero status."
     fi
 
     # Restart container if certs are updated and the respective environmental variable is set
