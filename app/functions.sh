@@ -30,6 +30,8 @@ function parse_true() {
  declare -r START_HEADER='## Start of configuration add by letsencrypt container'
 [[ -z "${END_HEADER:-}" ]] && \
  declare -r END_HEADER='## End of configuration add by letsencrypt container'
+[[ -z "${ACMESH_DNSAPI_WIKI_URL:-}" ]] && \
+ declare -r ACMESH_DNSAPI_WIKI_URL='https://github.com/acmesh-official/acme.sh/wiki/dnsapi'
 
 function check_nginx_proxy_container_run {
     local _nginx_proxy_container; _nginx_proxy_container=$(get_nginx_proxy_container)
@@ -423,4 +425,189 @@ function set_ownership_and_permissions {
     echo "Warning: $path does not exist. Skipping ownership and permissions check."
     return 1
   fi
+}
+
+function dns_provider_required_vars {
+    # Echo the accepted credential sets for a given acme.sh DNS API (--dns value).
+    # One set per line; variable names within a set are space separated.
+    # A provider is satisfied when every variable of *any one* set is present.
+    # No output means the provider is not part of the curated list (generic handling).
+    local dns_api="${1:-}"
+    case "$dns_api" in
+        dns_cf)              echo 'CF_Token CF_Account_ID'; echo 'CF_Key CF_Email' ;;
+        dns_aws)             echo 'AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY' ;;
+        dns_gd)              echo 'GD_Key GD_Secret' ;;
+        dns_azure)
+            echo 'AZUREDNS_SUBSCRIPTIONID AZUREDNS_TENANTID AZUREDNS_APPID AZUREDNS_CLIENTSECRET'
+            echo 'AZUREDNS_SUBSCRIPTIONID AZUREDNS_MANAGEDIDENTITY'
+            ;;
+        dns_dgon)            echo 'DO_API_KEY' ;;
+        dns_namecheap)       echo 'NAMECHEAP_USERNAME NAMECHEAP_API_KEY NAMECHEAP_SOURCEIP' ;;
+        dns_gandi_livedns)   echo 'GANDI_LIVEDNS_KEY' ;;
+        dns_hetzner)         echo 'HETZNER_Token' ;;
+        dns_desec)           echo 'DEDYN_TOKEN' ;;
+        dns_linode_v4)       echo 'LINODE_V4_API_KEY' ;;
+        dns_ovh)             echo 'OVH_AK OVH_AS OVH_CK' ;;
+        dns_vultr)           echo 'VULTR_API_KEY' ;;
+        dns_dnsimple)        echo 'DNSimple_OAUTH_TOKEN' ;;
+        dns_he)              echo 'HE_Username HE_Password' ;;
+        dns_duckdns)         echo 'DuckDNS_Token' ;;
+        dns_cloudns)         echo 'CLOUDNS_AUTH_ID CLOUDNS_AUTH_PASSWORD' ;;
+        *)                   ;;
+    esac
+}
+
+function dns_provider_doc_url {
+    # Echo the acme.sh dnsapi script URL for a provider, pinned to the bundled acme.sh version.
+    local dns_api="${1:-}"
+    echo "https://github.com/acmesh-official/acme.sh/blob/${ACMESH_VERSION:-master}/dnsapi/${dns_api}.sh"
+}
+
+function check_dns_api_config {
+    # Validate that the required variables for a DNS provider are set, without contacting it.
+    # Usage: check_dns_api_config <label> <dns_api> [provided_var...]
+    # A variable counts as "set" if it is passed as an argument (i.e. present in the
+    # ACMESH_DNS_API_CONFIG map) or exported and non-empty in the environment.
+    # Returns 0 if the config looks complete (or the provider is unknown), 1 otherwise.
+    local label="${1:?missing label argument}"
+    local dns_api="${2:-}"
+    shift $(( $# > 2 ? 2 : $# ))
+
+    if [[ -z "$dns_api" ]]; then
+        echo "Error: [$label] the DNS_API property is required for the DNS-01 challenge but is not set."
+        echo "       See ${ACMESH_DNSAPI_WIKI_URL} for the list of supported DNS providers."
+        return 1
+    fi
+
+    # Set of variables considered available (passed as arguments).
+    local -A available=()
+    local key
+    for key in "$@"; do
+        [[ -n "$key" ]] && available["$key"]=1
+    done
+
+    local provider_sets
+    provider_sets="$(dns_provider_required_vars "$dns_api")"
+
+    if [[ -z "$provider_sets" ]]; then
+        echo "Info: [$label] DNS API '${dns_api}' is not in acme-companion's known providers list; skipping variable validation."
+        echo "      Refer to its acme.sh documentation to confirm the required variables:"
+        echo "      $(dns_provider_doc_url "$dns_api")"
+        echo "      ${ACMESH_DNSAPI_WIKI_URL}"
+        return 0
+    fi
+
+    # The provider is satisfied as soon as one accepted credential set is fully present.
+    local set_line var satisfied='false'
+    local -a set_vars missing_report=()
+    while IFS= read -r set_line; do
+        [[ -z "$set_line" ]] && continue
+        read -ra set_vars <<< "$set_line"
+        local -a set_missing=()
+        for var in "${set_vars[@]}"; do
+            if [[ -z "${available[$var]:-}" && -z "${!var:-}" ]]; then
+                set_missing+=("$var")
+            fi
+        done
+        if [[ ${#set_missing[@]} -eq 0 ]]; then
+            satisfied='true'
+            break
+        fi
+        missing_report+=("required: ${set_line} | missing: ${set_missing[*]}")
+    done <<< "$provider_sets"
+
+    if [[ "$satisfied" == 'true' ]]; then
+        echo "Info: [$label] DNS API '${dns_api}' configuration looks complete."
+        return 0
+    fi
+
+    echo "Warning: [$label] DNS API '${dns_api}' is missing required configuration variables."
+    local report
+    for report in "${missing_report[@]}"; do
+        echo "         - ${report}"
+    done
+    echo "         Set the missing variable(s) inside ACMESH_DNS_API_CONFIG (or as environment variables)."
+    echo "         Provider documentation: $(dns_provider_doc_url "$dns_api")"
+    echo "         DNS providers list: ${ACMESH_DNSAPI_WIKI_URL}"
+    return 1
+}
+
+function check_dns_api_configs {
+    # Validate every DNS-01 provider configuration available locally.
+    # mode: 'command' (default, prints a summary and returns non-zero on problems)
+    #       'startup' (warn only, never returns non-zero so it can't block startup).
+    local mode="${1:-command}"
+    local problems=0
+    local found_config='false'
+
+    # The docker-gen generated data file declares the parsed associative arrays
+    # DEFAULT_ACMESH_DNS_API_CONFIG and ACMESH_<cid>_DNS_API_CONFIG. It may not exist
+    # yet during early startup (before docker-gen's first run).
+    if [[ -f /app/letsencrypt_service_data ]]; then
+        # shellcheck source=/dev/null
+        source /app/letsencrypt_service_data
+    fi
+
+    # Global / default configuration set on the acme-companion container.
+    if declare -p DEFAULT_ACMESH_DNS_API_CONFIG &>/dev/null; then
+        found_config='true'
+        local -n global_cfg=DEFAULT_ACMESH_DNS_API_CONFIG
+        local -a global_keys=()
+        local gkey
+        for gkey in "${!global_cfg[@]}"; do
+            [[ "$gkey" == "DNS_API" || "$gkey" == "DNS_SLEEP" ]] && continue
+            global_keys+=("$gkey")
+        done
+        check_dns_api_config 'global (acme-companion)' "${global_cfg[DNS_API]:-}" "${global_keys[@]}" \
+            || problems=$(( problems + 1 ))
+    fi
+
+    # Per proxied container configurations.
+    local cfg_var
+    while IFS= read -r cfg_var; do
+        [[ -z "$cfg_var" ]] && continue
+        found_config='true'
+        local -n container_cfg="$cfg_var"
+        local cid="${cfg_var#ACMESH_}"
+        cid="${cid%_DNS_API_CONFIG}"
+        local -a container_keys=()
+        local ckey
+        for ckey in "${!container_cfg[@]}"; do
+            [[ "$ckey" == "DNS_API" || "$ckey" == "DNS_SLEEP" ]] && continue
+            container_keys+=("$ckey")
+        done
+        check_dns_api_config "container ${cid}" "${container_cfg[DNS_API]:-}" "${container_keys[@]}" \
+            || problems=$(( problems + 1 ))
+    done < <(compgen -A variable | grep -E '^ACMESH_[0-9a-fA-F]+(_[0-9a-fA-F]+)?_DNS_API_CONFIG$' || true)
+
+    if [[ "$found_config" == 'false' ]]; then
+        if [[ "${ACME_CHALLENGE:-}" == "DNS-01" ]]; then
+            if [[ -z "${ACMESH_DNS_API_CONFIG:-}" ]]; then
+                echo "Warning: ACME_CHALLENGE is set to DNS-01 but no ACMESH_DNS_API_CONFIG was found."
+                echo "         A DNS provider configuration is required to issue certificates with the DNS-01 challenge."
+                echo "         See ${ACMESH_DNSAPI_WIKI_URL}"
+                problems=$(( problems + 1 ))
+            else
+                echo "Info: ACMESH_DNS_API_CONFIG is set but the parsed configuration is not available yet."
+                echo "      Run 'docker exec <acme-companion> check_dns_config' once the container has started for full validation."
+            fi
+        else
+            echo "Info: no DNS-01 provider configuration found (ACMESH_DNS_API_CONFIG not set); nothing to check."
+        fi
+    fi
+
+    if [[ "$mode" == 'command' ]]; then
+        if (( problems > 0 )); then
+            echo "Result: ${problems} DNS provider configuration issue(s) found."
+            return 1
+        fi
+        echo "Result: all DNS provider configurations look complete."
+        return 0
+    fi
+
+    # startup mode: warn only, never block container start.
+    if (( problems > 0 )); then
+        echo "Warning: DNS provider configuration check found ${problems} issue(s). Run 'docker exec <acme-companion> check_dns_config' for details."
+    fi
+    return 0
 }

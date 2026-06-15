@@ -4,6 +4,7 @@ set -e
 globalTests+=(
 	docker_api
 	docker_api_legacy
+	dns_config_check
 	location_config
 	certs_single
 	certs_san

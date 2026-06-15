@@ -1,0 +1,11 @@
+#!/bin/bash
+
+# Diagnostic command: validate the DNS-01 provider configuration locally.
+# It checks that the required variables for each configured DNS provider are set
+# and points to the relevant documentation. It never contacts any DNS provider.
+
+# shellcheck source=functions.sh
+source /app/functions.sh
+
+echo '##### DNS provider configuration check #####'
+check_dns_api_configs command

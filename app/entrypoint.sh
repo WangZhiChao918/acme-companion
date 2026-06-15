@@ -212,6 +212,7 @@ if [[ "$*" == "/bin/bash /app/start.sh" ]]; then
     reload_nginx
     check_default_account
     check_renew_after_env
+    parse_true "${ACME_DNS_API_CONFIG_CHECK:=false}" && check_dns_api_configs startup
 fi
 
 exec "$@"

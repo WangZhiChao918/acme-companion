@@ -65,6 +65,20 @@ volumes:
 
 If you experience issues with the DNS-01 ACME challenge, please try to get it working outside of the container before opening an issue. If you can't get it working outside of the container, please seek support on the [acme.sh repository](https://github.com/acmesh-official).
 
+#### Validating the DNS provider configuration
+
+DNS-01 configuration errors (most commonly a missing provider credential variable) usually only surface as a confusing acme.sh failure during issuance. To catch them earlier, acme-companion can validate **locally** that the required variables for your chosen DNS provider are set. This validation **never contacts the DNS provider**: it only checks that the expected variables are present and points you to the relevant documentation.
+
+Run the `check_dns_config` diagnostic command against a running container:
+
+```console
+docker exec nginx-proxy-acme check_dns_config
+```
+
+For each configured provider it reports whether the configuration looks complete or which variables are missing, and links to the matching [acme.sh dnsapi documentation](https://github.com/acmesh-official/acme.sh/wiki/dnsapi). Providers not in acme-companion's known list are skipped with a notice and a documentation link rather than flagged as errors. The command exits `0` when everything looks complete and `1` when at least one issue is found.
+
+You can also run the same check automatically at container startup by setting the `ACME_DNS_API_CONFIG_CHECK` environment variable to `true` on the **acme-companion** container (it defaults to `false`). The startup check only logs warnings and never prevents the container from starting.
+
 #### Multi-domains certificates
 
 Specify multiple hosts with a comma delimiter to create multi-domains ([SAN](https://www.digicert.com/subject-alternative-name.htm)) certificates (the first domain in the list will be the base domain).
