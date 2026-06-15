@@ -111,6 +111,33 @@ volumes:
 
 **Note:** don't forget to replace `/path/to/nginx.tmpl` with the actual path to the [`nginx.tmpl`](https://raw.githubusercontent.com/nginx-proxy/nginx-proxy/main/nginx.tmpl) file you downloaded.
 
+### Generate a compose snippet with `generate_compose_example`
+
+If you want to quickly bootstrap a compose file for a static frontend site, the helper script `app/generate_compose_example` generates a minimal, ready-to-use `docker-compose.yml` snippet based on three parameters:
+
+| Flag | Description | Required |
+|------|-------------|----------|
+| `-d`, `--domain` | Your frontend domain name | Yes |
+| `-e`, `--email`  | ACME account email for Let's Encrypt | Yes |
+| `-p`, `--port`   | Internal port exposed by the frontend container | No (default `80`) |
+
+**Example:**
+
+```bash
+./app/generate_compose_example \
+  --domain app.example.com \
+  --email admin@example.com \
+  --port 3000
+```
+
+The script outputs a compose snippet containing:
+
+* An **nginx-proxy** service (ports 80/443)
+* An **acme-companion** service for automatic TLS
+* A **frontend** service (`nginx:alpine`) with the correct `VIRTUAL_HOST`, `LETSENCRYPT_HOST` and `VIRTUAL_PORT` labels
+
+Save the output to `docker-compose.yml`, place your static site files in an `./html` directory, and run `docker compose up -d`.
+
 ### Other (external) examples
 
 **Warning:** some of those examples might be outdated and not working properly with version >= `2.0` of this project.
